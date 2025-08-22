@@ -1,0 +1,170 @@
+# 文件名: main_settlement.py (V8 - 最终修正版)
+import pandas as pd
+import numpy as np
+import os
+from datetime import date
+import settlement_models  # 从我们的工具箱中导入
+
+# ==============================================================================
+# --- 配置区 ---
+# ==============================================================================
+INPUT_REGISTRATION_FILE = '报名明细 (2).csv'
+INPUT_HISTORY_FILE = '历史奖励-汇总.csv'
+OUTPUT_DIR = 'out'
+
+REWARD_MAPPING = {
+    'KYC 奖励': ['KYC发奖', '3天'],
+    '模板1活动2': ['净划入，阶梯返金', '7天'],
+    '模板1活动3': ['交易，阶梯返金', '7天'],
+    '模板2活动2': ['净划入+交易，阶梯返金', '7天'],
+    '模板3活动3': ['交易，阶梯返金', '7天'],
+    '模板4活动3': ['交易，阶梯返金', '7天'],
+    '特殊活动奖励': ['特殊活动奖励', '7天']
+}
+
+
+# ==============================================================================
+# --- 核心逻辑函数 ---
+# ==============================================================================
+
+def get_activity_id(activity_name):
+    if not isinstance(activity_name, str): return 'default'
+    return activity_name.split('_')[0].strip()
+
+
+def apply_rules(row, activity_rules, special_tiers):
+    """根据规则手册，为每一行数据计算奖励"""
+    if row.get('是否活动期间注册') != '是':
+        return ({}, None)
+
+    activity_id = get_activity_id(row['活动名称'])
+    model_name = activity_rules.get(activity_id, activity_rules.get('default', ''))
+
+    if model_name == 'StandardModels':
+        return (settlement_models.calculate_standard_models(row), model_name)
+    elif model_name.startswith('SpecialNetDepositTiers'):
+        tiers = special_tiers.get(model_name)
+        if tiers is not None:
+            reward = settlement_models.calculate_special_net_deposit_tiers(row, tiers)
+            return ({'特殊活动奖励': reward}, model_name)
+    elif model_name.startswith('SpecialTradingTiers'):
+        tiers = special_tiers.get(model_name)
+        if tiers is not None:
+            reward = settlement_models.calculate_special_trading_tiers(row, tiers)
+            return ({'特殊活动奖励': reward}, model_name)
+
+    return ({}, None)
+
+
+# ==============================================================================
+# --- 主执行流程 ---
+# ==============================================================================
+def main():
+    try:
+        print("正在加载规则和数据...")
+        df_activities = pd.read_csv('config_activities.csv', dtype=str)
+        df_special_tiers = pd.read_csv('config_special_tiers.csv')
+        df_reg = pd.read_csv(INPUT_REGISTRATION_FILE, dtype=str, low_memory=False)
+        df_history = pd.read_csv(INPUT_HISTORY_FILE, dtype=str, low_memory=False)
+    except FileNotFoundError as e:
+        print(f"错误：找不到文件 - {e.filename}。")
+        return
+
+    print("正在预处理报名数据...")
+    df_reg['活动名称_cleaned'] = df_reg['活动名称'].str.replace('一', '1').str.replace('二', '2').str.replace('三',
+                                                                                                              '3').str.replace(
+        '四', '4')
+    numeric_cols = ['活动期合约净划入', '活动期合约真实交易额']
+    for col in numeric_cols:
+        df_reg[col] = pd.to_numeric(df_reg[col].astype(str).str.replace(',', ''), errors='coerce').fillna(0)
+
+    activity_rules = df_activities.set_index('Activity_ID')['Model_Name'].to_dict()
+    special_tiers = {name: group for name, group in df_special_tiers.groupby('Model_Name')}
+
+    # --- 步骤一：计算理论奖励并生成《奖励1.csv》 ---
+    print("\n--- 步骤一: 正在计算理论奖励... ---")
+    results_series = df_reg.apply(apply_rules, axis=1, activity_rules=activity_rules, special_tiers=special_tiers)
+
+    df_reg['rewards_dict'] = results_series.apply(lambda x: x[0])
+    df_reg['model_used'] = results_series.apply(lambda x: x[1])
+
+    rewards_df = pd.json_normalize(df_reg['rewards_dict']).fillna(0)
+    df_reward1 = pd.concat([df_reg.drop(columns=['rewards_dict']), rewards_df], axis=1)
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    reward1_path = os.path.join(OUTPUT_DIR, '奖励1.csv')
+    df_reward1.to_csv(reward1_path, index=False, encoding='utf_8_sig')
+    print(f"理论奖励明细已保存至: {reward1_path}")
+
+    # --- 步骤二：对账并生成《今日应发奖励.csv》 ---
+    print("\n--- 步骤二: 正在进行对账并生成最终清单... ---")
+
+    all_reward_cols = list(rewards_df.columns)
+    id_vars = [col for col in df_reward1.columns if col not in all_reward_cols]
+    df_calc_long = df_reward1.melt(
+        id_vars=id_vars, value_vars=all_reward_cols,
+        var_name='奖励任务_内部', value_name='本次应发金额'
+    )
+    df_calc_long = df_calc_long[df_calc_long['本次应发金额'] > 0]
+
+    # --- 核心修正：优化的命名逻辑 ---
+    def generate_voucher_name(row):
+        # 优先判断特殊模型
+        if 'SpecialNetDepositTiers' in str(row['model_used']):
+            return '净划入，阶梯返金'
+        if 'SpecialTradingTiers' in str(row['model_used']):
+            return '交易，阶梯返金'
+        # 如果不是特殊模型，再从标准映射中查找
+        if row['奖励任务_内部'] in REWARD_MAPPING:
+            return REWARD_MAPPING[row['奖励任务_内部']][0]
+        # 最后的备用名称
+        return '其他奖励'
+
+    df_calc_long['卡券命名'] = df_calc_long.apply(generate_voucher_name, axis=1)
+    df_calc_long['Bonus Validity Period'] = df_calc_long['奖励任务_内部'].map(
+        lambda x: REWARD_MAPPING.get(x, ['N/A', '7天'])[1])
+
+    df_history_summary = df_history.groupby(['user_open_id', '卡券命名'])['金额Reward'].apply(
+        lambda x: pd.to_numeric(x, errors='coerce').sum()).reset_index()
+    df_history_summary.rename(columns={'金额Reward': '历史已发金额'}, inplace=True)
+
+    df_reconciled = pd.merge(df_calc_long, df_history_summary, on=['user_open_id', '卡券命名'], how='left')
+    df_reconciled['历史已发金额'] = df_reconciled['历史已发金额'].fillna(0)
+    df_reconciled['金额Reward'] = pd.to_numeric(df_reconciled['本次应发金额']) - pd.to_numeric(
+        df_reconciled['历史已发金额'])
+
+    df_final = df_reconciled[df_reconciled['金额Reward'] > 0].copy()
+
+    if not df_final.empty:
+        # --- 核心修正：最终输出格式化部分 ---
+        df_final['Date'] = date.today().strftime('%Y-%m-%d')
+
+        # 定义最终的表头和顺序
+        final_columns_order = [
+            'user_open_id', 'user_uuid', 'Risk Control Level', 'Risk Control Reason',
+            'Activity Name', '总监', 'Date', '金额Reward', 'Bonus Validity Period',
+            'KYC decision', '卡券命名'
+        ]
+
+        # 重命名原始列以匹配最终表头
+        df_final.rename(
+            columns={'活动名称': 'Activity Name', 'KYC状态': 'KYC decision', '风险等级': 'Risk Control Level'},
+            inplace=True, errors='ignore')
+
+        # 确保所有必需的列都存在于最终的DataFrame中，不存在则创建为空
+        for col in final_columns_order:
+            if col not in df_final.columns:
+                df_final[col] = ''
+
+        df_output = df_final[final_columns_order]
+
+        final_path = os.path.join(OUTPUT_DIR, '今日应发奖励.csv')
+        df_output.to_csv(final_path, index=False, encoding='utf_8_sig')
+        print(f"最终发奖清单已保存至: {final_path}")
+        print(f"共生成 {len(df_output)} 条发奖记录。")
+    else:
+        print("对账完成，今日无任何应发奖励。")
+
+
+if __name__ == '__main__':
+    main()
